@@ -1,5 +1,13 @@
 package com.hearyou.alert;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.hearyou.persistence.entity.AlertDeadLetterEntity;
+import com.hearyou.persistence.entity.CrisisTicketEntity;
+import com.hearyou.persistence.entity.OnCallRosterEntity;
+import com.hearyou.persistence.mapper.AlertDeadLetterMapper;
+import com.hearyou.persistence.mapper.CrisisTicketMapper;
+import com.hearyou.persistence.mapper.OnCallRosterMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
@@ -9,15 +17,13 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
  * On-Call L1 -> L2 -> L3 Crisis Alert Escalation State Machine.
- * Driven by Redis ZSet Delayed Queue + Redisson Distributed Lock for idempotent ticket escalation.
- *
- * State transitions: PENDING_ACK (L1) --[timeout]--> PENDING_ACK (L2) --[timeout]--> ESCALATED_CRITICAL (L3)
- * Any level --[counselor clicks ACK]--> ACKED (terminates escalation).
+ * Driven by Redis ZSet Delayed Queue + Redisson Distributed Lock + MySQL Roster & Dead-Letter Persistence.
  */
 @Slf4j
 @Service
@@ -29,23 +35,32 @@ public class EscalationStateMachineService {
 
     private final StringRedisTemplate redisTemplate;
     private final RedissonClient redissonClient;
+    private final OnCallRosterMapper rosterMapper;
+    private final CrisisTicketMapper ticketMapper;
+    private final AlertDeadLetterMapper deadLetterMapper;
+    private final FeishuWebhookClient feishuWebhookClient;
     private final long timeoutSeconds;
     private final int maxLevel;
 
     public EscalationStateMachineService(
             StringRedisTemplate redisTemplate,
             RedissonClient redissonClient,
+            OnCallRosterMapper rosterMapper,
+            CrisisTicketMapper ticketMapper,
+            AlertDeadLetterMapper deadLetterMapper,
+            FeishuWebhookClient feishuWebhookClient,
             @Value("${hearyou.alert.escalation.timeout-seconds:300}") long timeoutSeconds,
             @Value("${hearyou.alert.escalation.max-level:3}") int maxLevel) {
         this.redisTemplate = redisTemplate;
         this.redissonClient = redissonClient;
+        this.rosterMapper = rosterMapper;
+        this.ticketMapper = ticketMapper;
+        this.deadLetterMapper = deadLetterMapper;
+        this.feishuWebhookClient = feishuWebhookClient;
         this.timeoutSeconds = timeoutSeconds;
         this.maxLevel = maxLevel;
     }
 
-    /**
-     * Enqueues a newly created L1 crisis ticket into the delayed escalation queue.
-     */
     public void scheduleEscalationCheck(String ticketNo, int currentLevel) {
         long executeAtEpochSec = Instant.now().getEpochSecond() + timeoutSeconds;
         String member = ticketNo + ":" + currentLevel;
@@ -54,9 +69,6 @@ public class EscalationStateMachineService {
         log.info("[Escalation] Scheduled check for ticket={} level={} in {}s", ticketNo, currentLevel, timeoutSeconds);
     }
 
-    /**
-     * Invoked when an on-call counselor clicks the "Acknowledge (ACK)" button on Feishu/WeCom card.
-     */
     public boolean acknowledgeTicket(String ticketNo, String counselorCode) {
         RLock lock = redissonClient.getLock(LOCK_PREFIX + ticketNo);
         try {
@@ -64,6 +76,11 @@ public class EscalationStateMachineService {
                 return false;
             }
             redisTemplate.opsForValue().set(TICKET_STATUS_PREFIX + ticketNo, "ACKED:" + counselorCode, 24, TimeUnit.HOURS);
+            ticketMapper.update(null, new LambdaUpdateWrapper<CrisisTicketEntity>()
+                    .eq(CrisisTicketEntity::getTicketNo, ticketNo)
+                    .set(CrisisTicketEntity::getStatus, "ACKED")
+                    .set(CrisisTicketEntity::getAckedBy, counselorCode)
+                    .set(CrisisTicketEntity::getAckedAt, LocalDateTime.now()));
             log.info("[Escalation] Ticket={} ACKED by counselor={}. Escalation terminated.", ticketNo, counselorCode);
             return true;
         } catch (InterruptedException e) {
@@ -76,9 +93,6 @@ public class EscalationStateMachineService {
         }
     }
 
-    /**
-     * Polls Redis ZSet delayed queue every 5 seconds for unacknowledged tickets that exceeded SLA.
-     */
     @Scheduled(fixedDelay = 5000)
     public void pollDueEscalations() {
         long now = Instant.now().getEpochSecond();
@@ -89,7 +103,7 @@ public class EscalationStateMachineService {
         for (String member : dueItems) {
             Long removed = redisTemplate.opsForZSet().remove(DELAY_QUEUE_KEY, member);
             if (removed == null || removed == 0) {
-                continue; // Already claimed by another instance
+                continue;
             }
             processEscalationItem(member);
         }
@@ -110,20 +124,45 @@ public class EscalationStateMachineService {
             }
             String status = redisTemplate.opsForValue().get(TICKET_STATUS_PREFIX + ticketNo);
             if (status != null && status.startsWith("ACKED:")) {
-                log.debug("[Escalation] Ticket={} already ACKED, skipping.", ticketNo);
                 return;
             }
 
             int nextLevel = currentLevel + 1;
             if (nextLevel <= maxLevel) {
                 redisTemplate.opsForValue().set(TICKET_STATUS_PREFIX + ticketNo, "PENDING_ACK:" + nextLevel, 24, TimeUnit.HOURS);
-                log.warn("[Escalation] Ticket={} unacknowledged at L{}, escalating to L{}!", ticketNo, currentLevel, nextLevel);
-                // TODO: Dispatch MCP send_urgent_alert_card to nextLevel on_call_roster target
+                OnCallRosterEntity target = rosterMapper.selectOne(new LambdaQueryWrapper<OnCallRosterEntity>()
+                        .eq(OnCallRosterEntity::getEscalationLevel, nextLevel)
+                        .eq(OnCallRosterEntity::getIsOnDuty, true)
+                        .last("LIMIT 1"));
+
+                ticketMapper.update(null, new LambdaUpdateWrapper<CrisisTicketEntity>()
+                        .eq(CrisisTicketEntity::getTicketNo, ticketNo)
+                        .set(CrisisTicketEntity::getEscalationLevel, nextLevel)
+                        .set(target != null, CrisisTicketEntity::getAssignedCounselorId, target != null ? target.getId() : null));
+
+                String webhook = target != null ? target.getWebhookOrAddr() : "YOUR_L" + nextLevel + "_WEBHOOK";
+                feishuWebhookClient.sendInteractiveCrisisCard(
+                        webhook, ticketNo, nextLevel, "HIGH",
+                        "L" + currentLevel + " 超时未认领，已自动升级至 L" + nextLevel,
+                        "/api/v1/tickets/" + ticketNo + "/ack");
+                log.warn("[Escalation] Ticket={} unacknowledged at L{}, escalated to L{}", ticketNo, currentLevel, nextLevel);
                 scheduleEscalationCheck(ticketNo, nextLevel);
             } else {
                 redisTemplate.opsForValue().set(TICKET_STATUS_PREFIX + ticketNo, "ESCALATED_CRITICAL", 72, TimeUnit.HOURS);
-                log.error("[Escalation] Ticket={} reached max L{} without ACK! Persisting to alert_dead_letter.", ticketNo, maxLevel);
-                // TODO: Persist into MySQL alert_dead_letter for manual supervisor follow-up
+                ticketMapper.update(null, new LambdaUpdateWrapper<CrisisTicketEntity>()
+                        .eq(CrisisTicketEntity::getTicketNo, ticketNo)
+                        .set(CrisisTicketEntity::getStatus, "ESCALATED_CRITICAL"));
+
+                AlertDeadLetterEntity dl = new AlertDeadLetterEntity();
+                dl.setTicketNo(ticketNo);
+                dl.setEscalationLevel(maxLevel);
+                dl.setTargetChannel("SUPERVISOR_ESCALATION");
+                dl.setPayloadJson("{\"ticketNo\":\"" + ticketNo + "\",\"reason\":\"MAX_ESCALATION_UNACKNOWLEDGED\"}");
+                dl.setErrorMessage("Reached max L" + maxLevel + " without counselor ACK");
+                dl.setRetryCount(maxLevel);
+                dl.setResolved(false);
+                deadLetterMapper.insert(dl);
+                log.error("[Escalation] Ticket={} reached max L{} without ACK! Persisted to alert_dead_letter.", ticketNo, maxLevel);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

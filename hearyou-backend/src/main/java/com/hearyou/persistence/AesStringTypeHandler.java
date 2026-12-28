@@ -3,10 +3,6 @@ package com.hearyou.persistence;
 import com.hearyou.security.AesEncryptor;
 import org.apache.ibatis.type.BaseTypeHandler;
 import org.apache.ibatis.type.JdbcType;
-import org.springframework.beans.BeansException;
-import org.springframework.context.ApplicationContext;
-import org.springframework.context.ApplicationContextAware;
-import org.springframework.stereotype.Component;
 
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
@@ -14,17 +10,16 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 
 /**
- * MyBatis TypeHandler for transparent AES-256-GCM encryption/decryption of sensitive columns
- * (chat_record.content_encrypted, crisis_ticket.summary_encrypted).
+ * MyBatis TypeHandler for transparent AES-256-GCM encryption/decryption of sensitive columns ONLY
+ * (explicitly bound via @TableField(typeHandler = AesStringTypeHandler.class) on content_encrypted & summary_encrypted).
+ * Intentionally NOT a Spring @Component so MyBatis does not register it globally for all String columns.
  */
-@Component
-public class AesStringTypeHandler extends BaseTypeHandler<String> implements ApplicationContextAware {
+public class AesStringTypeHandler extends BaseTypeHandler<String> {
 
-    private static AesEncryptor aesEncryptor;
+    private static volatile AesEncryptor aesEncryptor;
 
-    @Override
-    public void setApplicationContext(ApplicationContext applicationContext) throws BeansException {
-        aesEncryptor = applicationContext.getBean(AesEncryptor.class);
+    public static void bindEncryptor(AesEncryptor encryptor) {
+        aesEncryptor = encryptor;
     }
 
     @Override

@@ -1,5 +1,6 @@
 package com.hearyou.security;
 
+import com.hearyou.persistence.AesStringTypeHandler;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -30,6 +31,7 @@ public class AesEncryptor {
             throw new IllegalArgumentException("AES-256 key must be exactly 32 bytes after Base64 decoding");
         }
         this.secretKey = new SecretKeySpec(decoded, "AES");
+        AesStringTypeHandler.bindEncryptor(this);
     }
 
     public String encrypt(String plaintext) {

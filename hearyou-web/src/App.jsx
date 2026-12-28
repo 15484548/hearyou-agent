@@ -17,9 +17,11 @@ export default function App() {
   const [visionEnabled, setVisionEnabled] = useState(false);
   const [visualScore, setVisualScore] = useState(0);
   const [showCrisisModal, setShowCrisisModal] = useState(false);
+  const [authToken, setAuthToken] = useState('');
 
   const sessionIdRef = useRef(`sess-${Date.now()}`);
   const videoRef = useRef(null);
+  const audioInputRef = useRef(null);
   const trackerRef = useRef(null);
   const rafRef = useRef(null);
   const bottomRef = useRef(null);
@@ -29,8 +31,40 @@ export default function App() {
   }, [messages]);
 
   useEffect(() => {
+    fetch('/api/v1/auth/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 1001 })
+    })
+      .then((r) => r.json())
+      .then((d) => { if (d?.token) setAuthToken(d.token); })
+      .catch(() => {});
     return () => stopVision();
   }, []);
+
+  async function handleAudioUpload(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const form = new FormData();
+    form.append('file', file);
+    try {
+      const resp = await fetch('/api/v1/audio/transcribe', {
+        method: 'POST',
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+        body: form
+      });
+      const data = await resp.json();
+      if (data?.text) {
+        setInput((prev) => (prev ? `${prev} ${data.text}` : data.text));
+      } else {
+        alert('语音转写服务未配置 Key，已自动降级为纯文本输入。');
+      }
+    } catch {
+      alert('语音上传失败，请确认后端已启动。');
+    } finally {
+      e.target.value = '';
+    }
+  }
 
   async function toggleVision() {
     if (visionEnabled) {
@@ -91,10 +125,12 @@ export default function App() {
     try {
       const resp = await fetch('/api/v1/chat/stream', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-User-Role': 'USER' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {})
+        },
         body: JSON.stringify({
           sessionId: sessionIdRef.current,
-          userId: 1001,
           sessionOwnerId: 1001,
           message: text,
           audioRiskScore: null,
@@ -186,6 +222,22 @@ export default function App() {
       </main>
 
       <form className="composer" onSubmit={sendMessage}>
+        <input
+          ref={audioInputRef}
+          type="file"
+          accept=".mp3,audio/mpeg"
+          style={{ display: 'none' }}
+          onChange={handleAudioUpload}
+        />
+        <button
+          type="button"
+          className="vision-btn"
+          onClick={() => audioInputRef.current?.click()}
+          disabled={streaming}
+          title="上传 .mp3 语音转写"
+        >
+          语音(.mp3)
+        </button>
         <input
           type="text"
           value={input}

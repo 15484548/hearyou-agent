@@ -1,0 +1,54 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: hearyou-backend
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/hearyou?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:hearyou_dev_123}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 2000ms
+  kafka:
+    bootstrap-servers: ${KAFKA_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      retries: 3
+    consumer:
+      group-id: hearyou-group
+      auto-offset-reset: earliest
+  ai:
+    ollama:
+      base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
+      chat:
+        options:
+          model: ${OLLAMA_CHAT_MODEL:qwen2.5:7b}
+    openai:
+      api-key: ${OPENAI_API_KEY:sk-placeholder-set-via-env}
+      base-url: ${OPENAI_BASE_URL:https://api.openai.com}
+
+hearyou:
+  security:
+    # 32-byte Base64 AES-256 key (override via env in production!)
+    aes-key-base64: ${HEARYOU_AES_KEY:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
+  fusion:
+    weights:
+      text: 0.60
+      audio: 0.25
+      visual: 0.15
+    high-risk-threshold: 3.0
+    middle-risk-threshold: 1.5
+  alert:
+    escalation:
+      # Production default: 300s (5 minutes). Set to 15s during local demo/testing!
+      timeout-seconds: ${HEARYOU_ESCALATION_TIMEOUT:300}
+      max-level: 3
+  executor:
+    io-core-pool-size: 16
+    io-max-pool-size: 64
+    io-queue-capacity: 200

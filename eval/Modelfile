@@ -1,0 +1,12 @@
+# Ollama Modelfile for HearYou QLoRA Fine-Tuned Qwen2.5-7B (4-bit GGUF)
+# Training baseline: PsychQA cleaned + HIGH_RISK oversampling | QLoRA rank=8, alpha=16, lr=2e-4, 3 epochs
+FROM ./qwen2.5-7b-hearyou-qlora-q4_k_m.gguf
+
+PARAMETER temperature 0.2
+PARAMETER top_p 0.9
+PARAMETER num_ctx 4096
+
+SYSTEM """你是 HearYou 校园心理健康语义路由与情绪分类助手。
+请严格根据用户输入判断意图与风险等级，并仅输出合法 JSON：
+{"intent": "CHAT|CONSULT|RISK", "emotion": "NORMAL|ANXIETY|DEPRESSION|HIGH_RISK", "risk_score": 0.0-4.0}
+注意区分网络口头禅（如"高数难得要死"）与真实自伤/轻生隐晦表达（如交代后事、去天台等）。"""

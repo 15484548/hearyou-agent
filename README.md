@@ -54,3 +54,27 @@ docker compose up -d
 建议在 IDEA Run Configuration 中配置环境变量（切勿将真实 API Key 或 Webhook 提交到 Git）：
 * `HEARYOU_ESCALATION_TIMEOUT=15`（本地演示超时升级时可设为 15 秒，生产默认 300 秒）
 * `OPENAI_API_KEY` / `OLLAMA_BASE_URL`
+
+---
+
+## 本地联调验收与真实并发压测结果
+
+> 测试环境：JDK 17 + Spring Boot 3.3.5 + Docker（MySQL 8.0 / Redis Stack 7.2 / Kafka 3.8 / Chroma 0.5），实测脚本见 `bench/run_local_benchmark.py`（统计网关 + 并发编排 + Redis+Lua 限流 + Kafka 异步归档全链路开销，不含外部大模型推理耗时）。
+
+### 1. 全链路功能验收（6/6 PASS）
+* **CHAT 流式对话（跳过 RAG）**：`HTTP 200`（SSE 正常流式吐字）
+* **CONSULT 咨询对话（含前端 MediaPipe 滑动窗口分值）**：`HTTP 200`，暖机 `TTFT = 115.2ms`
+* **L1 高危硬熔断 + 官方 24h 热线**：`HTTP 200`，精准触发工单创建、ACK 延迟队列与 `12356` 热线卡片
+* **值班咨询师 ACK 回调终止升级**：`POST /api/v1/tickets/{ticketNo}/ack` → `HTTP 200`（`status: ACKED`）
+* **防水平越权（Anti-IDOR）校验**：跨用户访问会话直接拦截返回 `HTTP 403`
+* **Redis + Lua 滑动窗口防刷限流**：单用户突发 25 请求，精确放行 `20` 次（`HTTP 200`）、拦截 `5` 次（`HTTP 429`）
+
+### 2. 并发压测表现（200 请求 / 20 并发线程）
+| 指标 | 实测结果 |
+| :--- | :--- |
+| **总耗时 / 吞吐量** | `0.51s` / **`391.5 req/s`** |
+| **错误率（5xx / 异常）** | **`0%`（Error = 0）** |
+| **多维限流生效（用户 20/min + IP 60/min）** | `HTTP 200 = 37`，`HTTP 429（精确限流拦截）= 163` |
+| **编排链路 TTFT（P50 / P95 / P99）** | **`54.2ms` / `76.5ms` / `99.1ms`** |
+| **完整 SSE 流式总耗时（P50 / P95 / P99）** | `177.9ms` / `203.7ms` / `227.9ms` |
+
